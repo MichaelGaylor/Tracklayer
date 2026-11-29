@@ -164,6 +164,21 @@
             "download_sha256": "92d94a390b6b854af7e9cfaaec6e0d928c25c4038c64aea720cd3c8de54d9bd3",
             "download_size": 58474,
             "install_size": 183025
+        },
+        {
+            "version": "0.2.9",
+            "status": "testing",
+            "runtime": "ipc",
+            "kicad_version": "9.0",
+            "platforms": [
+                "windows",
+                "macos",
+                "linux"
+            ],
+            "download_url": "https://github.com/MichaelGaylor/Tracklayer/releases/download/v0.2.9/tracklayer-pcm-0.2.9.zip",
+            "download_sha256": "c67034e0748d07db036e6da0e61584c149075cd26eb1bae13d44f08edc9e26bc",
+            "download_size": 61910,
+            "install_size": 194937
         }
     ]
 }
