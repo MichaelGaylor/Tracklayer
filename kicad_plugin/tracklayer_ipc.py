@@ -72,6 +72,8 @@ def layer_enum(name: str):
 
 
 def apply_routes(board, b, routes):
+    from tracklayer.writer import split_tees
+    split_tees(routes)
     nets = {n.name: n for n in board.get_nets()}
     items = []
     for r in routes.values():

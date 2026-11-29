@@ -168,6 +168,7 @@ class ShapeRouter:
         gr, g = self.gr, self.g
         items, centres = gr._net_items(net)
         comps = gr._components(items)
+        snap, tracks = self._snapper(net)
         out = []
         for comp in comps:
             pts = set()
@@ -177,14 +178,55 @@ class ShapeRouter:
             others = [c for c in comp if c not in centres]
             # tracks, vias and pours: thin the cells to a 1 mm lattice (always keep a few)
             step = max(1, int(round(1.0 / g.pitch)))
+            raw = set()
             for (l, j, i) in others:
                 if j % step == 0 and i % step == 0:
-                    pts.add((l,) + g.to_xy(j, i))
-            if not pts and others:
+                    raw.add((l,) + g.to_xy(j, i))
+            if not pts and not raw and others:
                 for (l, j, i) in others[:8]:
-                    pts.add((l,) + g.to_xy(j, i))
+                    raw.add((l,) + g.to_xy(j, i))
+            # a cell centre near a track or via of the net is moved onto it: a track that starts a tenth of a
+            # millimetre beside a stub's centreline is joined by copper but is a dangling end to KiCad. A track's
+            # own ends are the tidiest places to start from, so they are offered too.
+            comp_set = set(comp)
+            for (l, x, y) in raw:
+                pts.add(snap(l, x, y))
+            for t in tracks:
+                l = self.lidx[t.layer]
+                for (x, y) in ((t.x1, t.y1), (t.x2, t.y2)):
+                    if (l,) + g.to_cell(x, y) in comp_set:
+                        pts.add((l, x, y))
             out.append(sorted(pts))
         return out
+
+    def _snapper(self, net: int):
+        """A function moving (layer, x, y) onto the nearest via centre, track end or track centreline of the
+        net within a cell of it, and the net's tracks on the routed layers."""
+        g = self.g
+        tracks = [t for t in self.b.tracks if t.net == net and t.layer in self.lidx]
+        vias = [v for v in self.b.vias if v.net == net]
+
+        def snap(l, x, y):
+            for v in vias:
+                if self.layers[l] in v.layers and math.hypot(v.x - x, v.y - y) <= v.size / 2 + g.pitch:
+                    return (l, v.x, v.y)
+            best = None
+            for t in tracks:
+                if self.lidx[t.layer] != l:
+                    continue
+                for (ex, ey) in ((t.x1, t.y1), (t.x2, t.y2)):
+                    d = math.hypot(ex - x, ey - y)
+                    if d <= t.width / 2 + g.pitch and (best is None or d < best[0]):
+                        best = (d, ex, ey)
+                if best is not None:
+                    continue
+                d = _seg_dist(x, y, x, y, t.x1, t.y1, t.x2, t.y2)
+                if d <= t.width / 2 + g.pitch and (best is None or d < best[0]):
+                    dx, dy = t.x2 - t.x1, t.y2 - t.y1
+                    tt = max(0.0, min(1.0, ((x - t.x1) * dx + (y - t.y1) * dy) / (dx * dx + dy * dy or 1.0)))
+                    best = (d, t.x1 + tt * dx, t.y1 + tt * dy)
+            return (l, best[1], best[2]) if best is not None else (l, x, y)
+        return snap, tracks
 
     # ------------------------------------------------------------------ via lattice
     def _via_ok(self, net: int, c: RouteClass) -> np.ndarray:
@@ -259,6 +301,7 @@ class ShapeRouter:
                 what = sorted({labels.get((l,) + self.g.to_cell(x, y), '') for (l, x, y) in targets} - {''})[:6]
                 self.say(f'  {name}: no path for {len(others)} remaining connection(s) ({", ".join(what) or "copper"})')
                 r.complete = False
+                r.unreached = sorted(targets)
                 break
             reached = others.pop(where[path[-1]])
             n_vias = len(r.vias)
@@ -305,6 +348,7 @@ class ShapeRouter:
             return None
         closed = set()
         expansions = 0
+        deadline = time.time() + self.o.shape_time
         verts = [obs[l].vertices() for l in range(L)]
         pnets = [np.array(obs[l].poly_net) for l in range(L)]
         while heap:
@@ -321,8 +365,8 @@ class ShapeRouter:
                 path.reverse()
                 return path
             expansions += 1
-            if expansions > self.o.shape_expansions:
-                return None
+            if expansions > self.o.shape_expansions or (expansions % 20 == 0 and time.time() > deadline):
+                return None     # a connection that cannot be made would otherwise search for an hour
             gc = gscore[k]
             cx, cy = [], []
             # targets on this layer, nearest first
@@ -466,15 +510,28 @@ class ShapeRouter:
                 self.routes[n] = r
                 self._paint_route(r)
         failed = [n for n in self.nets if n not in self.routes or not self.routes[n].complete]
-        self.say(f'  pass 1 done in {time.time() - t0:.1f} s: {len(failed)} incomplete')
-        # rip-up and retry: free the area around a failed net, route it first, then put the others back
+        t1 = time.time()
+        self.say(f'  pass 1 done in {t1 - t0:.1f} s: {len(failed)} incomplete')
+        budget = self.o.retry_time * (t1 - t0)
+        out_of_time = False
+        # rip-up and retry: free the area around what a failed net could not reach, route it first, then put
+        # the others back. A try that does not pay off is undone completely, the failed net's earlier partial
+        # route included: what it did manage to connect is never thrown away.
         for p in range(2, self.o.passes + 1):
-            if not failed:
+            if not failed or out_of_time:
                 break
             tp = time.time()
             before = len(failed)
             for n in list(failed):
+                if time.time() - t1 > budget:
+                    self.say(f'  retry time used up ({budget:.0f} s, {self.o.retry_time:g} x pass 1): stopping with what there is')
+                    out_of_time = True
+                    break
+                old = self.routes.get(n)
                 victims = self._blockers(n)
+                if not victims:        # nothing in the way to pull up: the same search would fail the same way
+                    continue
+                tn = time.time()
                 saved = {v: self.routes[v] for v in victims if v in self.routes}
                 for v in victims:
                     self.routes.pop(v, None)
@@ -492,15 +549,23 @@ class ShapeRouter:
                             self._paint_route(rv)
                         else:
                             lost.append(v)
-                    if lost:   # no net gain: put things back as they were
-                        self.routes.pop(n, None)
-                        for v in lost:
-                            self.routes.pop(v, None)
-                        self.routes.update(saved)
-                        self._rebuild()
+                    if not lost:
+                        self.say(f'  {self.b.net_name(n)}: routed after pulling up {", ".join(self.b.net_name(v) for v in victims)} '
+                                 f'({time.time() - tn:.1f} s)')
+                        continue
+                    # no net gain: put things back as they were
+                    self.routes.pop(n, None)
+                    for v in lost:
+                        self.routes.pop(v, None)
+                    self.say(f'  {self.b.net_name(n)}: routed, but {", ".join(self.b.net_name(v) for v in lost)} '
+                             f'then did not; undone ({time.time() - tn:.1f} s)')
                 else:
-                    self.routes.update(saved)
-                    self._rebuild()
+                    self.say(f'  {self.b.net_name(n)}: still no path with {", ".join(self.b.net_name(v) for v in victims)} '
+                             f'pulled up ({time.time() - tn:.1f} s)')
+                self.routes.update(saved)
+                if old is not None:
+                    self.routes[n] = old
+                self._rebuild()
             failed = [n for n in self.nets if n not in self.routes or not self.routes[n].complete]
             self.say(f'  pass {p} done in {time.time() - tp:.1f} s: {len(failed)} incomplete')
             if len(failed) >= before:
@@ -516,21 +581,56 @@ class ShapeRouter:
         if self.unrouted:
             self.say('unrouted: ' + ', '.join(self.b.net_name(n) for n in self.unrouted))
 
-    def _blockers(self, net: int) -> list[int]:
-        """Routed nets with copper near the straight lines between this net's pads."""
-        ps = [p for p in self.b.pads if p.net == net]
-        if len(ps) < 2:
-            return []
-        out = set()
-        for a, b in zip(ps, ps[1:]):
-            for n, r in self.routes.items():
-                if n == net or n in out:
+    def _blockers(self, net: int, near: float = 2.0, most: int = 8, big: int = 16) -> list[int]:
+        """Routed nets in the way of this one: those with copper within `near` of a point it could not
+        reach, or of the straight line from there to the nearest point it did reach. The nearest `most`
+        of them, closest first. Pulling up only these keeps the retry local, so the nets put back
+        afterwards nearly always route again and the pass stays quick. With nothing recorded about the
+        failure (the net never routed at all), the lines between its pads stand in.
+
+        A net with a pour, or one of more than `big` pads, is never pulled up: routing it again costs
+        minutes (a plane net can be a hundred pads), and its copper near the failure is rarely what is
+        in the way, since a pour net's pads mostly join through the pour."""
+        r = self.routes.get(net)
+        pours = {z.net for z in self.b.zones if not z.is_keepout and z.net > 0}
+        pads = {}
+        for p in self.b.pads:
+            pads[p.net] = pads.get(p.net, 0) + 1
+        lines: list[tuple[float, float, float, float]] = []
+        if r is not None and r.unreached:
+            tree = [(x, y) for layer, x1, y1, x2, y2, w in r.segments for (x, y) in ((x1, y1), (x2, y2))]
+            tree += [p for p in r.vias]
+            seen = set()
+            for (l, x, y) in r.unreached:
+                k = (round(x, 2), round(y, 2))
+                if k in seen:
                     continue
-                for layer, x1, y1, x2, y2, ws in r.segments:
-                    if _seg_dist(a.x, a.y, b.x, b.y, x1, y1, x2, y2) < 2.0:
-                        out.add(n)
-                        break
-        return sorted(out)
+                seen.add(k)
+                if tree:
+                    tx, ty = min(tree, key=lambda q: math.hypot(q[0] - x, q[1] - y))
+                else:
+                    others = [(p.x, p.y) for p in self.b.pads if p.net == net and math.hypot(p.x - x, p.y - y) > 1e-3]
+                    tx, ty = min(others, key=lambda q: math.hypot(q[0] - x, q[1] - y)) if others else (x, y)
+                lines.append((x, y, tx, ty))
+                lines.append((x, y, x, y))                       # the spot itself, hemmed in by its neighbours
+        else:
+            ps = [p for p in self.b.pads if p.net == net]
+            lines = [(a.x, a.y, b.x, b.y) for a, b in zip(ps, ps[1:])]
+        if not lines:
+            return []
+        dist: dict[int, float] = {}
+        for n, rr in self.routes.items():
+            if n == net or n in pours or pads.get(n, 0) > big:
+                continue
+            best = math.inf
+            for (ax, ay, bx, by) in lines:
+                for layer, x1, y1, x2, y2, ws in rr.segments:
+                    best = min(best, _seg_dist(ax, ay, bx, by, x1, y1, x2, y2) - ws / 2)
+                for (vx, vy) in rr.vias:
+                    best = min(best, _seg_dist(ax, ay, bx, by, vx, vy, vx, vy) - rr.params[2] / 2)
+            if best < near:
+                dist[n] = best
+        return sorted(sorted(dist), key=lambda n: dist[n])[:most]
 
 
 def _area(poly) -> float:

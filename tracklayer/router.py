@@ -43,6 +43,7 @@ class Options:
     layers: list[str] | None = None
     layer_costs: dict | None = None   # {'F.Cu': 1.6}: a track on that layer counts 1.6 times its length
     passes: int = 8
+    retry_time: float = 1.0       # the retry passes together may take this many times as long as pass 1 did
     via_cost: float = 4.0         # mm of track a via is worth
     bend_cost: float = 0.3        # mm per direction change
     zone_cost: float = 0.3        # extra cost factor for running through another net's plane-sized pour
@@ -72,6 +73,7 @@ class Options:
     shape_corners: int = 160      # shape engine: nearest obstacle corners tried from each point
     shape_vias: int = 40          # shape engine: nearest via spots tried from each point
     shape_expansions: int = 10000 # shape engine: search budget per connection
+    shape_time: float = 30.0      # shape engine: seconds one connection's search may take before it is given up
     shape_weight: float = 1.25    # shape engine: heuristic weight (>1 trades a little length for speed)
 
 
@@ -101,6 +103,7 @@ class NetRoute:
     length: float = 0.0
     params: tuple[float, float, float, float] = (0.25, 0.2, 0.8, 0.4)   # width, clearance, via size, via drill
     via_layers: tuple[str, str] | None = None
+    unreached: list[tuple[int, float, float]] = field(default_factory=list)   # (layer index, x, y) it could not reach
 
 
 class Router:

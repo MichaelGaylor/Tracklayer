@@ -11,7 +11,7 @@ from tracklayer.shape_router import ShapeRouter
 from tracklayer.smooth import smooth_polyline
 from tracklayer.writer import write_board
 
-from boards import header_and_chip, two_resistors, with_pour
+from boards import board, footprint, header_and_chip, two_resistors, with_pour
 
 
 def _load(text: str):
@@ -192,6 +192,39 @@ def test_shape_exact_clearance_is_tight():
                     d = _seg_rect_dist(x1, y1, x2, y2, p) - w / 2
                 best = min(best, d)
     assert 0.2 - 1e-6 <= best < 0.25
+
+
+def test_shape_keeps_what_it_could_route_of_an_incomplete_net():
+    """One pad of a three-pad net sits inside a rule area no track may enter. The other two are joined and
+    stay joined through the retry passes (a retry that gets no further used to throw the partial route away)."""
+    smd = ('smd', 'rect', ['F.Cu'])
+    r1 = footprint('R1', 6, 10, 0, [('1', *smd[:2], 0, -3, 1.0, 1.2, smd[2], 'A'), ('2', *smd[:2], 0, 3, 1.0, 1.2, smd[2], 'B')])
+    r2 = footprint('R2', 18, 10, 0, [('1', *smd[:2], 0, -3, 1.0, 1.2, smd[2], 'A'), ('2', *smd[:2], 0, 3, 1.0, 1.2, smd[2], 'B')])
+    r3 = footprint('R3', 30, 10, 0, [('1', *smd[:2], 0, -3, 1.0, 1.2, smd[2], 'A'), ('2', *smd[:2], 0, 3, 1.0, 1.2, smd[2], 'B')])
+    wall = ('\t(zone\n\t\t(net 0)\n\t\t(net_name "")\n\t\t(layers "F&B.Cu")\n\t\t(name "wall")\n'
+            '\t\t(keepout\n\t\t\t(tracks not_allowed)\n\t\t\t(vias not_allowed)\n\t\t\t(pads allowed)\n\t\t\t(copperpour allowed)\n\t\t\t(footprints allowed)\n\t\t)\n'
+            '\t\t(polygon\n\t\t\t(pts\n\t\t\t\t(xy 26 0)\n\t\t\t\t(xy 36 0)\n\t\t\t\t(xy 36 20)\n\t\t\t\t(xy 26 20)\n\t\t\t)\n\t\t)\n\t)\n')
+    b = _load(board(36, 20, [r1, r2, r3], wall))
+    r = ShapeRouter(b, _nets(b), Options(verbose=False, passes=3))
+    r.run()
+    assert len(r.unrouted) == 2
+    for n in r.unrouted:
+        rt = r.routes[n]
+        assert not rt.complete and rt.segments and rt.unreached
+        xs = [x for layer, x1, y1, x2, y2, w in rt.segments for x in (x1, x2)]
+        assert 5 <= min(xs) and max(xs) <= 19
+
+
+def test_write_splits_a_track_that_starts_part_way_along_another():
+    """A branch the router started from the middle of a track: the through track is cut there, so KiCad
+    sees three tracks meeting end to end instead of a dangling one."""
+    from tracklayer.router import NetRoute
+    from tracklayer.writer import split_tees
+    r = NetRoute(1, segments=[('F.Cu', 0, 0, 10, 0, 0.25), ('F.Cu', 4, 0, 4, 5, 0.25), ('B.Cu', 4, 1, 4, -1, 0.25)])
+    assert split_tees({1: r}) == 1
+    assert sorted(r.segments) == sorted([('F.Cu', 0, 0, 4, 0, 0.25), ('F.Cu', 4, 0, 10, 0, 0.25),
+                                         ('F.Cu', 4, 0, 4, 5, 0.25), ('B.Cu', 4, 1, 4, -1, 0.25)])
+    assert split_tees({1: r}) == 0
 
 
 def test_shape_pour_net():

@@ -7,14 +7,60 @@ of those nets are removed first.
 """
 from __future__ import annotations
 
+import math
 import uuid
 
 from .board import Board
 from .sexp import fmt
 
 
+def split_tees(routes) -> int:
+    """Cut a segment where a track of its net ends part-way along it, so the end lands on a segment end.
+
+    The routers start a later connection of a net from any point of the copper laid so far, the middle of a
+    track included. KiCad only takes a track end that sits on another track's end, a pad or a via as joined,
+    and reports the branch as dangling otherwise. Splitting the through track at the branch's end gives the
+    same copper in a form KiCad reads as connected. Returns the number of segments split."""
+    eps = 1e-4
+    n = 0
+    for r in routes.values():
+        by_layer: dict[str, list] = {}
+        for s in r.segments:
+            by_layer.setdefault(s[0], []).append(s)
+        out = []
+        for layer, segs in by_layer.items():
+            ends = {(round(x, 5), round(y, 5)) for s in segs for (x, y) in ((s[1], s[2]), (s[3], s[4]))}
+            for s in segs:
+                _, x1, y1, x2, y2, w = s
+                dx, dy = x2 - x1, y2 - y1
+                l2 = dx * dx + dy * dy
+                cuts = []
+                if l2 > 1e-12:
+                    for (px, py) in ends:
+                        if math.hypot(px - x1, py - y1) <= eps or math.hypot(px - x2, py - y2) <= eps:
+                            continue
+                        t = ((px - x1) * dx + (py - y1) * dy) / l2
+                        if 0.0 < t < 1.0 and math.hypot(x1 + t * dx - px, y1 + t * dy - py) <= eps:
+                            cuts.append((t, px, py))
+                if not cuts:
+                    out.append(s)
+                    continue
+                cuts.sort()
+                ax, ay = x1, y1
+                for t, px, py in cuts:
+                    if math.hypot(px - ax, py - ay) > eps:
+                        out.append((layer, ax, ay, px, py, w))
+                        ax, ay = px, py
+                if math.hypot(x2 - ax, y2 - ay) > eps:
+                    out.append((layer, ax, ay, x2, y2, w))
+                n += 1
+        r.segments[:] = out
+    return n
+
+
 def write_board(board: Board, routes, remove=None, out_path: str | None = None) -> str:
     """`remove`: existing Track/Via objects (with their source spans) to delete from the file first."""
+    split_tees(routes)
     text = board.text
     if remove:
         spans = [it.span for it in remove if it.span]

@@ -30,6 +30,8 @@ def main(argv=None) -> int:
     ap.add_argument('--nets', nargs='*', default=None, help='only route nets matching these patterns (fnmatch)')
     ap.add_argument('--exclude', nargs='*', default=[], help='never route nets matching these patterns')
     ap.add_argument('--passes', type=int, default=8, help='rip-up and reroute passes (default 8)')
+    ap.add_argument('--retry-time', type=float, default=1.0, metavar='FRAC',
+                    help='shape engine: the retry passes together may take FRAC times as long as pass 1 did (default 1)')
     ap.add_argument('--angles', choices=['45', 'any', '90'], default='45')
     ap.add_argument('--via-cost', type=float, default=4.0, help='mm of track one via is worth (default 4)')
     ap.add_argument('--bend-cost', type=float, default=0.3)
@@ -40,6 +42,8 @@ def main(argv=None) -> int:
     ap.add_argument('--zone-cost-class', action='append', default=[], metavar='CLASS=FACTOR',
                     help='scale the pour-crossing cost for nets of a class, e.g. Gate=0.2 for gate drives that live inside the switching cell')
     ap.add_argument('--search-budget', type=int, default=10000, help='shape engine: expansions per connection before giving up (default 10000)')
+    ap.add_argument('--search-time', type=float, default=30.0, metavar='SECONDS',
+                    help='shape engine: seconds one connection may be searched for before giving up (default 30)')
     ap.add_argument('--no-zone-nets', action='store_true', help='do not route pads of nets that have pours')
     ap.add_argument('--pour-obstacle', type=float, default=0.0, metavar='FRAC',
                     help='pours covering less than FRAC of the board are hard obstacles for other nets (default off)')
@@ -82,7 +86,7 @@ def main(argv=None) -> int:
     for item in a.zone_cost_class:
         name, _, val = item.partition('=')
         zone_cost_class[name.strip()] = float(val or 1.0)
-    opts = Options(engine=a.engine, via_pitch=a.via_pitch, pitch=a.pitch, layer_costs=layer_costs, shape_expansions=a.search_budget, layers=a.layers.split(',') if a.layers else None, passes=a.passes,
+    opts = Options(engine=a.engine, via_pitch=a.via_pitch, pitch=a.pitch, layer_costs=layer_costs, shape_expansions=a.search_budget, shape_time=a.search_time, layers=a.layers.split(',') if a.layers else None, passes=a.passes, retry_time=a.retry_time,
                    via_cost=a.via_cost, bend_cost=a.bend_cost, zone_cost=a.zone_cost, zone_cost_local=a.zone_cost_local, zone_cost_class=zone_cost_class, zone_flow_cost=a.zone_flow_cost, angles=a.angles,
                    route_zone_nets=not a.no_zone_nets, via_in_pad=a.via_in_pad, margin=a.margin,
                    pour_obstacle_frac=a.pour_obstacle, pour_depth=a.pour_depth,

@@ -48,6 +48,8 @@ def _netclasses_from_board(board, b):
 
 def apply_routes(board, b, routes):
     """Add Tracklayer's routes to a live pcbnew board. Returns (segments, vias) added."""
+    from tracklayer.writer import split_tees
+    split_tees(routes)
     ns, nv = 0, 0
     for r in routes.values():
         net = board.FindNet(b.net_name(r.net))

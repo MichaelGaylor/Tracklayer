@@ -175,7 +175,8 @@ def fanout(b: Board, nets: set[int], neck_width: float | None = None, stub_min: 
                 # ... and the tracks already on the board: the stub on its own layer, the via on every layer
                 for t in near_tracks:
                     cq = max(cl, b.clearance(t.net)) if t.net > 0 else cl
-                    if t.layer == layer and _seg_seg_dist((p.x, p.y, vx, vy), (t.x1, t.y1, t.x2, t.y2)) < neck / 2 + t.width / 2 + cq:
+                    if t.layer == layer and (_seg_seg_cross(p.x, p.y, vx, vy, t.x1, t.y1, t.x2, t.y2)
+                                             or _seg_seg_dist((p.x, p.y, vx, vy), (t.x1, t.y1, t.x2, t.y2)) < neck / 2 + t.width / 2 + cq):
                         return False
                     if with_via and _seg_dist(vx, vy, t.x1, t.y1, t.x2, t.y2) < vd / 2 + t.width / 2 + cq:
                         return False
@@ -184,7 +185,7 @@ def fanout(b: Board, nets: set[int], neck_width: float | None = None, stub_min: 
                     if snet == p.net or sl != layer:
                         continue
                     cq = max(cl, scl)
-                    if _seg_seg_dist((p.x, p.y, vx, vy), sseg) < neck / 2 + sw / 2 + cq:
+                    if _seg_seg_cross(p.x, p.y, vx, vy, *sseg) or _seg_seg_dist((p.x, p.y, vx, vy), sseg) < neck / 2 + sw / 2 + cq:
                         return False
                     if with_via and _seg_dist(vx, vy, *sseg) < vd / 2 + sw / 2 + cq:
                         return False
@@ -217,6 +218,11 @@ def fanout(b: Board, nets: set[int], neck_width: float | None = None, stub_min: 
             placed.append((vx, vy, vd))
             stubs.append((layer, (p.x, p.y, vx, vy), neck, p.net, cl))
     return out
+
+
+def _span(s: tuple) -> tuple:
+    """A segment's layer and ends, either way round."""
+    return (s[0],) + tuple(sorted([(round(s[1], 6), round(s[2], 6)), (round(s[3], 6), round(s[4], 6))]))
 
 
 def _in_poly(x: float, y: float, pts: list) -> bool:
@@ -360,22 +366,33 @@ def prune(routes: dict, fo: dict[int, tuple[list, list]], b: Board) -> tuple[int
 
     "Joined as before" is measured by copper overlap, and "still holds together" by how KiCad joins items
     (a track end on the other item), so nothing is removed that would leave an unconnected end behind.
-    A net left incomplete keeps all of it: the escape is where the missing track will be drawn from.
+    A net the router could not finish is treated the same: the stubs and vias its partial route uses stay,
+    the rest go. (An escape left for hand routing is a dangling via to KiCad's DRC, and its interactive
+    router starts from the pad just as well.)
     """
     gone_vias = gone_stubs = 0
     for net, (segs, vias) in fo.items():
-        r = routes.get(net)
-        if r is None or not r.complete or not segs:
+        if not segs:
             continue
+        r = routes.get(net)
+        r_segments = list(r.segments) if r is not None else []
+        r_vias = list(r.vias) if r is not None else []
+        # the router sometimes lays a track along a stub, pad to via, on its way out: one copy is enough, and
+        # it is the stub that is weighed below, so the route's copy goes (it would dangle once the via went)
+        doubled = {_span(s) for s in segs}
+        if r is not None and any(_span(s) in doubled for s in r_segments):
+            r.segments[:] = [s for s in r.segments if _span(s) not in doubled]
+            r_segments = [s for s in r_segments if _span(s) not in doubled]
+        via_d = r.params[2] if r is not None else b.netclass(net).via_diameter
         items: list[tuple] = [('p', p) for p in b.pads if p.net == net]
         items += [('z', z) for z in b.zones if z.net == net and not z.is_keepout]
         anchors = set(range(len(items)))
         at: dict[tuple, int] = {}
-        for s in list(segs) + list(r.segments) + [(t.layer, t.x1, t.y1, t.x2, t.y2, t.width) for t in b.tracks if t.net == net]:
+        for s in list(segs) + r_segments + [(t.layer, t.x1, t.y1, t.x2, t.y2, t.width) for t in b.tracks if t.net == net]:
             if ('s', *s[:5]) not in at:
                 at[('s', *s[:5])] = len(items)
                 items.append(('s', *s))
-        for (x, y, d) in [(v.x, v.y, v.size) for v in b.vias if v.net == net] + [(x, y, r.params[2]) for (x, y) in r.vias]:
+        for (x, y, d) in [(v.x, v.y, v.size) for v in b.vias if v.net == net] + [(x, y, via_d) for (x, y) in r_vias]:
             if ('v', x, y) not in at:
                 at[('v', x, y)] = len(items)
                 items.append(('v', x, y, d))
@@ -449,10 +466,45 @@ def prune(routes: dict, fo: dict[int, tuple[list, list]], b: Board) -> tuple[int
                         if k < first:
                             strict[k].discard(j)
                 del items[first:], strict[first:], loose[first:]
-        if len(keep_segs) == len(segs) and not drop_vias:
+        # a stub whose far end now holds nothing (a bare stub laid where no via fitted, or one whose via has
+        # just gone) is cut back to the last thing of the net that touches it, or taken out when only its pad does
+        shortened: list[tuple] = []
+        for k, stub in enumerate(list(keep_segs)):
+            if stub not in segs:                                # a bridge added above
+                continue
+            layer, x1, y1, x2, y2, w = stub
+            si = at[('s', *stub[:5])]
+            if _end_held(items, si, x2, y2, alive):
+                continue
+            dx, dy = x2 - x1, y2 - y1
+            L2 = dx * dx + dy * dy or 1.0
+            far = 0.0
+            for j in loose[si]:
+                if j not in alive:
+                    continue
+                it = items[j]
+                if it[0] == 's' and it[1] == layer:
+                    for (ex, ey) in ((it[2], it[3]), (it[4], it[5])):
+                        if _seg_dist(ex, ey, x1, y1, x2, y2) <= (w + it[6]) / 2 + 1e-6:
+                            far = max(far, ((ex - x1) * dx + (ey - y1) * dy) / L2)
+                elif it[0] == 'v':
+                    far = max(far, ((it[1] - x1) * dx + (it[2] - y1) * dy) / L2)
+            far = min(far, 1.0)
+            if far <= 1e-6:
+                keep_segs[k] = None
+                alive.discard(si)
+            else:
+                new = (layer, x1, y1, x1 + far * dx, y1 + far * dy, w)
+                keep_segs[k] = new
+                items[si] = ('s', *new)
+                shortened.append(new)
+            gone_stubs += 1
+        keep_segs = [s for s in keep_segs if s is not None]
+        if len(keep_segs) == len(segs) and not drop_vias and not shortened:
             continue
         # a track the router ran to a via that is now gone is a spur: trim it back, end by end
-        routed = {at[('s', *s[:5])] for s in r.segments} - {at[('s', *s[:5])] for s in segs}
+        base = _groups(strict, alive, anchors)
+        routed = {at[('s', *s[:5])] for s in r_segments} - {at[('s', *s[:5])] for s in segs}
         removed = set(range(n)) - alive
         queue = [j for i in removed for j in loose[i] if j in routed]
         trimmed: set[int] = set()
@@ -466,15 +518,16 @@ def prune(routes: dict, fo: dict[int, tuple[list, list]], b: Board) -> tuple[int
             alive.discard(i)
             trimmed.add(i)
             queue += [j for j in loose[i] if j in routed and j in alive]
-        if trimmed and _groups(strict, alive, anchors) != want:
+        if trimmed and _groups(strict, alive, anchors) != base:
             alive |= trimmed                                    # cannot happen for a true dead end; be safe
             trimmed = set()
-        if trimmed:
+        if trimmed and r is not None:
             cut = {items[i][1:6] for i in trimmed}
             r.segments[:] = [s for s in r.segments if s[:5] not in cut]
             gone_stubs += len(trimmed)
         lost = {s[:5] for s in segs} - {s[:5] for s in keep_segs}
         b.tracks[:] = [t for t in b.tracks if not (t.net == net and t.span is None and (t.layer, t.x1, t.y1, t.x2, t.y2) in lost)]
+        b.tracks += [Track(x1, y1, x2, y2, w, layer, net) for (layer, x1, y1, x2, y2, w) in shortened]
         b.vias[:] = [v for v in b.vias if not (v.net == net and v.span is None and (v.x, v.y) in drop_vias)]
         segs[:] = keep_segs
         vias[:] = [v for v in vias if v not in drop_vias]

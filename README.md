@@ -41,8 +41,8 @@ as the board has. Blind and buried vias are not supported.
   vias, so a wide supply track can never wall in the pins beside it. `--no-fanout` turns it off.
   After routing, the fan-out copper the router did not use is taken back: a via nothing reaches on
   another layer, a stub the net left some other way, a spur that ran to a via now gone. Nothing is
-  removed unless every pad of the net is still joined afterwards, and a net left incomplete keeps its
-  escapes for hand routing.
+  removed that joins two things of the net, on finished and unfinished nets alike, so no stub ends or
+  lone vias are left for KiCad's DRC to report.
   Every connection is routed at its class width; only one that cannot leave or reach a pad at that
   width (a header pin, a pad the fan-out found no room for) drops to the neck width.
 * **Pours can say which way their current runs.** Name a power pour `PGND flow x` (or `flow y`) and a
@@ -108,6 +108,8 @@ anything critical first; the plugin keeps existing tracks and routes the rest.
 | `--pitch` | 0.2 mm | Grid engine: grid pitch. Smaller is slower and finds narrower gaps. |
 | `--via-pitch` | 0.25 mm | Shape engine: spacing of the candidate via spots. |
 | `--passes` | 8 | Retry passes: each one pulls up the tracks in the way of a failed net and tries again. |
+| `--search-time` | 30 | Shape engine: seconds one connection may be searched for. A pin nothing can reach is given up at this point instead of after the whole expansion budget. |
+| `--retry-time` | 1 | Shape engine: the retry passes together get this many times the first pass's time, then the router stops with what it has. |
 | `--via-cost` | 4 mm | What a via is worth in mm of track: the router only drops one when the alternative is that much longer. Raise it for fewer vias. |
 | `--bend-cost` | 0.3 mm | What a corner is worth in mm of track: the router goes that much further to save a corner. |
 | `--zone-cost` | 0.3 | Extra cost factor for crossing a plane-sized pour of another net (both engines). |
